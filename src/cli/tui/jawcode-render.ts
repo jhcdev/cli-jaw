@@ -12,17 +12,73 @@ let _tui: any = null;
 let _interactive: any = null;
 let _initialized = false;
 
+/**
+ * Raised when the pre-built jawcode TUI bundles are absent from this build —
+ * e.g. an npm release published without the generated `dist/src/lib/tui/*.mjs`
+ * artifacts (see scripts/atomic-build.sh, which only copies them when present).
+ * Callers can catch this and fall back to `--simple` line mode instead of
+ * crashing with a raw ERR_MODULE_NOT_FOUND stack trace.
+ */
+export class JawcodeBundleMissingError extends Error {
+    readonly code = 'JAWCODE_BUNDLE_MISSING';
+    constructor(cause?: unknown) {
+        super(
+            'jawcode TUI assets are missing from this build (dist/src/lib/tui/*.mjs were not bundled). '
+            + 'Reinstall a complete release, or run `jaw chat --simple` for line mode.',
+            cause === undefined ? undefined : { cause },
+        );
+        this.name = 'JawcodeBundleMissingError';
+    }
+}
+
+function isModuleNotFound(err: unknown): boolean {
+    return !!err && typeof err === 'object'
+        && (err as { code?: unknown }).code === 'ERR_MODULE_NOT_FOUND';
+}
+
 export async function initJawcodeTui(): Promise<void> {
     if (_initialized) return;
-    await import('../../lib/tui/bun-shim.mjs');
-    _tui = await import('../../lib/tui/jawcode-tui-bundle.mjs');
+    try {
+        await import('../../lib/tui/bun-shim.mjs');
+        _tui = await import('../../lib/tui/jawcode-tui-bundle.mjs');
+    } catch (err) {
+        // Distinguish a missing bundle (broken/partial package) from genuine
+        // runtime errors so the caller can degrade gracefully to line mode.
+        if (isModuleNotFound(err)) throw new JawcodeBundleMissingError(err);
+        throw err;
+    }
     try {
         _interactive = await import('../../lib/tui/jawcode-interactive-bundle.mjs');
         await _interactive.initTheme?.(false);
     } catch {
-        _interactive = { theme: {} };
+        // No interactive bundle: provide a functional ANSI theme rather than an
+        // empty object. Consumers call theme.fg/bold/italic directly (some
+        // without a null guard), so an empty theme would crash the status bar.
+        _interactive = { theme: defaultAnsiTheme() };
     }
     _initialized = true;
+}
+
+// Minimal terminal theme used when the jawcode interactive bundle is absent.
+// Mirrors the Theme surface the TUI actually calls: fg(color, text) plus the
+// text-style helpers.
+function defaultAnsiTheme(): Record<string, unknown> {
+    const FG: Record<string, string> = {
+        accent: '\x1b[38;2;96;165;250m',
+        muted: '\x1b[90m',
+        success: '\x1b[32m',
+        error: '\x1b[31m',
+        warning: '\x1b[33m',
+    };
+    const wrap = (open: string) => (text: string) => `${open}${text}\x1b[0m`;
+    return {
+        fg: (color: string, text: string) => (FG[color] ? `${FG[color]}${text}\x1b[0m` : text),
+        bold: wrap('\x1b[1m'),
+        italic: wrap('\x1b[3m'),
+        underline: wrap('\x1b[4m'),
+        strikethrough: wrap('\x1b[9m'),
+        dim: wrap('\x1b[2m'),
+    };
 }
 
 function ensureInit(): void {
